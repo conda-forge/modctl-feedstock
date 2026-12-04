@@ -17,7 +17,36 @@ build:
       - let prefix = $env.LIBRARY_PREFIX? | default $env.PREFIX
       # build main app and generate license data
       - let build_time = date now | format date "%Y-%m-%dT%H:%M:%SZ"
-      - let short_commit_hash = (http get https://api.github.com/repos/modelpack/modctl/commits/v${{ version }}).sha | str substring 0..6
+      # Resolve the commit SHA that the version tag points to via `git ls-remote`:
+      # git's smart HTTP transport on github.com is not subject to the GitHub REST
+      # API's unauthenticated per-IP rate limit (60/h) that makes api.github.com
+      # calls from CI runners fail intermittently with 403. Both the tag ref and
+      # its peeled "^{}" form are requested so that this works for annotated tags
+      # (tag object -> commit) and lightweight tags (ref already is the commit).
+      - |
+        def get-short-commit-hash [
+            url: string
+            tag: string
+            delays: list<duration> = [5sec 15sec 30sec 1min 3min]
+        ] {
+            for $delay in $delays {
+                let result = (
+                    do { ^git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=30 ls-remote $url $tag $'($tag)^{}' } | complete
+                )
+                if ($result.exit_code == 0) and ($result.stdout | is-not-empty) {
+                    return ($result.stdout
+                        | lines
+                        | split column "\t" sha ref
+                        | where ref ends-with "^{}"
+                        | get -o 0.sha
+                        | default ($result.stdout | lines | split column "\t" sha ref | get -o 0.sha)
+                        | str substring 0..6)
+                }
+                sleep $delay
+            }
+            error make {msg: $'could not resolve the commit SHA for tag ($tag) at ($url) after ($delays | length) attempts'}
+        }
+        let short_commit_hash = (get-short-commit-hash https://github.com/modelpack/modctl $'refs/tags/v${{ version }}')
       - ^go build -o ($prefix)/bin/ -v -ldflags=$'-s -w -X github.com/modelpack/modctl/pkg/version.BuildTime=($build_time) -X github.com/modelpack/modctl/pkg/version.GitCommit=($short_commit_hash) -X github.com/modelpack/modctl/pkg/version.GitVersion=${{ version }}' .
       - ^go-licenses save . --save_path=library_licenses
       # generate shell completions
